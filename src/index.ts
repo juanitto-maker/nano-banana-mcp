@@ -2,9 +2,16 @@ export interface Env {
   MCP_AUTH_TOKEN: string;
   GEMINI_API_KEY: string;
   IMAGES: KVNamespace;
+  // Optional: the most images Gemini may be asked for per UTC day. Unset means no limit.
+  DAILY_IMAGE_LIMIT?: string;
 }
 
 const IMAGE_TTL_SECONDS = 86400;
+
+// Image links are public, so the id in them is the only thing protecting the image: a full
+// random UUID. Ids issued before 1.2.0 were 8 characters, and edit_image still accepts those.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const LEGACY_ID_RE = /^[a-z0-9-]{8}$/i;
 
 function base64ToBytes(base64: string): Uint8Array {
   const binary = atob(base64);
@@ -315,7 +322,7 @@ const TOOL_DEFINITION = {
     "The result includes a publicly reachable URL for each image (valid for 24 hours) alongside the raw image content. " +
     "Each image is returned with the settings it was produced under — resolution, aspect ratio, seed and " +
     "temperature — so those can be reported back to the user and reused in a follow-up request. " +
-    "Each URL's trailing 8-character id can be passed to edit_image to make further edits to that image. " +
+    "The last path segment of each URL is the image id, which can be passed to edit_image to make further edits to that image. " +
     "The model is selectable via the optional 'model' parameter and defaults to the normal Gemini 2.5 Flash Image model.",
   inputSchema: {
     type: "object",
@@ -391,8 +398,8 @@ const EDIT_TOOL_DEFINITION = {
   name: "edit_image",
   description:
     "Edit an existing image with a natural-language instruction, using Google's Gemini 2.5 Flash Image model (nano banana). " +
-    "The source image can be a public HTTPS URL or the 8-character id from a previous generate_image/edit_image result " +
-    "(the trailing segment of its returned URL). The result includes a publicly reachable URL for each output image " +
+    "The source image can be a public HTTPS URL or the image id from a previous generate_image/edit_image result " +
+    "(the last path segment of its returned URL). The result includes a publicly reachable URL for each output image " +
     "(valid for 24 hours) alongside the raw image content, plus the settings it was produced under. " +
     "The model is selectable via the optional 'model' parameter and defaults to the normal Gemini 2.5 Flash Image model.",
   inputSchema: {
@@ -401,7 +408,7 @@ const EDIT_TOOL_DEFINITION = {
       image: {
         type: "string",
         description:
-          "A public HTTPS URL to the source image, or the 8-character id from a previous generate_image/edit_image result.",
+          "A public HTTPS URL to the source image, or the image id from a previous generate_image/edit_image result.",
       },
       instruction: {
         type: "string",
@@ -552,7 +559,7 @@ async function resolveSourceImage(
   env: Env,
   image: string
 ): Promise<{ data: string; mimeType: string } | { error: string }> {
-  if (/^[a-z0-9-]{8}$/i.test(image)) {
+  if (UUID_RE.test(image) || LEGACY_ID_RE.test(image)) {
     const { value, metadata } = await env.IMAGES.getWithMetadata<{ mimeType?: string }>(
       `img:${image}`,
       "text"
@@ -585,21 +592,119 @@ async function resolveSourceImage(
   }
 
   return {
-    error: "'image' must be an https:// URL or an 8-character id from a previous result",
+    error: "'image' must be an https:// URL or an image id from a previous result",
   };
+}
+
+// The daily limit's tally lives in KV, which is eventually consistent and not atomic, so it is a
+// safety net rather than an exact meter: calls handled by separate Worker instances at the same
+// moment can go a few over. This in-memory figure covers calls sharing one instance.
+let usageSeen = { day: "", count: 0 };
+const USAGE_TTL_SECONDS = 2 * 86400;
+
+// Returns why the next generation must not run, or null once it has been counted.
+async function claimDailySlot(env: Env): Promise<string | null> {
+  const setting = String(env.DAILY_IMAGE_LIMIT ?? "").trim();
+  if (setting === "") return null;
+  if (!/^\d+$/.test(setting)) {
+    return "DAILY_IMAGE_LIMIT is set but is not a whole number, so nothing was generated. Fix or remove it.";
+  }
+  const limit = Number(setting);
+  const day = new Date().toISOString().slice(0, 10);
+  const key = `usage:${day}`;
+
+  try {
+    const stored = Number(await env.IMAGES.get(key)) || 0;
+    // No await between reading and raising the in-memory figure, so parallel calls sharing this
+    // instance cannot take the same slot.
+    const used = Math.max(stored, usageSeen.day === day ? usageSeen.count : 0);
+    if (used >= limit) {
+      return `Daily image limit reached (${limit}). It resets at 00:00 UTC; raise DAILY_IMAGE_LIMIT to allow more.`;
+    }
+    const count = used + 1;
+    usageSeen = { day, count };
+
+    const save = () =>
+      env.IMAGES.put(key, String(Math.max(count, usageSeen.count)), {
+        expirationTtl: USAGE_TTL_SECONDS,
+      });
+    await save().catch(async () => {
+      // KV takes one write per second to a key, so parallel calls can collide: wait and retry.
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      await save();
+    });
+    return null;
+  } catch (err: any) {
+    // Fail closed: a limit that cannot be counted must not be skipped.
+    console.error("daily image limit: KV failed:", err?.message ?? String(err));
+    return "Could not record today's image count, so nothing was generated (DAILY_IMAGE_LIMIT is set). Try again shortly.";
+  }
 }
 
 async function storeImage(
   env: Env,
   img: { data: string; mimeType: string },
-  ctx: { origin: string; token: string }
+  ctx: { origin: string }
 ): Promise<string> {
-  const id = crypto.randomUUID().slice(0, 8);
+  const id = crypto.randomUUID();
   await env.IMAGES.put(`img:${id}`, img.data, {
     expirationTtl: IMAGE_TTL_SECONDS,
     metadata: { mimeType: img.mimeType },
   });
-  return `${ctx.origin}/${ctx.token}/img/${id}`;
+  // Never put the connector token in a link: links get pasted and shared.
+  return `${ctx.origin}/i/${id}`;
+}
+
+// Compares the connector token in constant time. Both sides are hashed first, so the loop always
+// runs over 32 bytes and neither the token's length nor a matching prefix shows in the timing.
+async function isToken(presented: string, expected: string | undefined): Promise<boolean> {
+  if (!expected) return false;
+  const encoder = new TextEncoder();
+  const [a, b] = await Promise.all(
+    [presented, expected].map(async (value) =>
+      new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value)))
+    )
+  );
+  let difference = 0;
+  for (let i = 0; i < a.length; i++) difference |= a[i] ^ b[i];
+  return difference === 0;
+}
+
+// A generated image is already paid for, so a storage failure must not lose it: the image still
+// goes back inline, with a note where its link would have been.
+async function storeImageOrNote(
+  env: Env,
+  img: { data: string; mimeType: string },
+  ctx: { origin: string }
+): Promise<string> {
+  try {
+    return await storeImage(env, img, ctx);
+  } catch (err: any) {
+    const reason = String(err?.message ?? err).slice(0, 200);
+    console.error("image not stored:", reason);
+    return `Image not stored, so it has no link (${reason}). It is attached below.`;
+  }
+}
+
+async function serveImage(env: Env, id: string): Promise<Response> {
+  const { value, metadata } = await env.IMAGES.getWithMetadata<{ mimeType?: string }>(
+    `img:${id}`,
+    "text"
+  );
+  if (value === null) {
+    return new Response(JSON.stringify({ error: "not found" }), {
+      status: 404,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  return new Response(base64ToBytes(value), {
+    status: 200,
+    headers: {
+      "Content-Type": metadata?.mimeType || "image/png",
+      "Cache-Control": "public, max-age=86400",
+    },
+  });
 }
 
 // One text block per image: URL on its own first line, then the settings actually used. The raw
@@ -611,7 +716,7 @@ function buildImageBlock(url: string, settings: string) {
 async function handleRpc(
   req: JsonRpcRequest,
   env: Env,
-  ctx: { origin: string; token: string }
+  ctx: { origin: string }
 ): Promise<any> {
   switch (req.method) {
     case "initialize":
@@ -620,7 +725,7 @@ async function handleRpc(
         capabilities: {
           tools: {},
         },
-        serverInfo: { name: "nano-banana-mcp", version: "1.1.0" },
+        serverInfo: { name: "nano-banana-mcp", version: "1.2.0" },
       });
 
     case "tools/list":
@@ -671,6 +776,12 @@ async function handleRpc(
             resolution: resolution.value,
           };
 
+          const refusal = await claimDailySlot(env);
+          if (refusal) {
+            failure = { variant: i + 1, message: refusal };
+            break;
+          }
+
           let images: Array<{ type: string; data: string; mimeType: string }>;
           try {
             images = await callGemini(env, prompt, params);
@@ -680,7 +791,7 @@ async function handleRpc(
           }
 
           for (const img of images) {
-            const url = await storeImage(env, img, ctx);
+            const url = await storeImageOrNote(env, img, ctx);
             const settings = formatSettings({
               size: decodeImageSize(img.data),
               requestedAspectRatio: aspectRatio.value,
@@ -759,11 +870,13 @@ async function handleRpc(
             model: model.value,
             resolution: resolution.value,
           };
+          const refusal = await claimDailySlot(env);
+          if (refusal) return toolError(req.id, `edit_image failed: ${refusal}`);
           const images = await callGeminiEdit(env, source, instruction, params);
 
           const textBlocks: any[] = [];
           for (const img of images) {
-            const url = await storeImage(env, img, ctx);
+            const url = await storeImageOrNote(env, img, ctx);
             textBlocks.push(
               buildImageBlock(
                 url,
@@ -796,42 +909,36 @@ async function handleRpc(
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    // Expect path: /<MCP_AUTH_TOKEN>/mcp or /<MCP_AUTH_TOKEN>/img/<id>
+    // Expect path: /i/<image id>, /<MCP_AUTH_TOKEN>/mcp, or /<MCP_AUTH_TOKEN>/img/<id>
     const parts = url.pathname.split("/").filter(Boolean);
     const token = parts[0];
     const endpoint = parts[1];
 
-    if (!token || token !== env.MCP_AUTH_TOKEN) {
+    // The public image route, matched before the token check: a link opens one image and
+    // nothing else.
+    if (parts.length === 2 && parts[0] === "i" && UUID_RE.test(parts[1])) {
+      if (request.method !== "GET") {
+        return new Response("Method not allowed", { status: 405 });
+      }
+      return serveImage(env, parts[1]);
+    }
+
+    if (!token || !(await isToken(token, env.MCP_AUTH_TOKEN))) {
       return new Response(JSON.stringify({ error: "unauthorized" }), {
         status: 401,
         headers: { "Content-Type": "application/json" },
       });
     }
 
+    // Links issued before 1.2.0 carry the token. They only work for someone who already holds
+    // it, so they stay until the images behind them expire.
     if (endpoint === "img") {
       const id = parts[2];
       if (request.method !== "GET" || !id) {
         return new Response("Method not allowed", { status: 405 });
       }
 
-      const { value, metadata } = await env.IMAGES.getWithMetadata<{ mimeType?: string }>(
-        `img:${id}`,
-        "text"
-      );
-      if (value === null) {
-        return new Response(JSON.stringify({ error: "not found" }), {
-          status: 404,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-
-      return new Response(base64ToBytes(value), {
-        status: 200,
-        headers: {
-          "Content-Type": metadata?.mimeType || "image/png",
-          "Cache-Control": "public, max-age=86400",
-        },
-      });
+      return serveImage(env, id);
     }
 
     if (endpoint !== "mcp") {
@@ -862,7 +969,7 @@ export default {
       );
     }
 
-    const result = await handleRpc(body, env, { origin: url.origin, token });
+    const result = await handleRpc(body, env, { origin: url.origin });
     return new Response(JSON.stringify(result), {
       headers: { "Content-Type": "application/json" },
     });
