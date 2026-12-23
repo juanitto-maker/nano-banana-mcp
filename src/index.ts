@@ -6,6 +6,11 @@ export interface Env {
 
 const IMAGE_TTL_SECONDS = 86400;
 
+// Image links are public, so the id in them is the only thing protecting the image: a full
+// random UUID. Ids issued before 1.2.0 were 8 characters, and edit_image still accepts those.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const LEGACY_ID_RE = /^[a-z0-9-]{8}$/i;
+
 function base64ToBytes(base64: string): Uint8Array {
   const binary = atob(base64);
   const bytes = new Uint8Array(binary.length);
@@ -315,7 +320,7 @@ const TOOL_DEFINITION = {
     "The result includes a publicly reachable URL for each image (valid for 24 hours) alongside the raw image content. " +
     "Each image is returned with the settings it was produced under — resolution, aspect ratio, seed and " +
     "temperature — so those can be reported back to the user and reused in a follow-up request. " +
-    "Each URL's trailing 8-character id can be passed to edit_image to make further edits to that image. " +
+    "The last path segment of each URL is the image id, which can be passed to edit_image to make further edits to that image. " +
     "The model is selectable via the optional 'model' parameter and defaults to the normal Gemini 2.5 Flash Image model.",
   inputSchema: {
     type: "object",
@@ -391,8 +396,8 @@ const EDIT_TOOL_DEFINITION = {
   name: "edit_image",
   description:
     "Edit an existing image with a natural-language instruction, using Google's Gemini 2.5 Flash Image model (nano banana). " +
-    "The source image can be a public HTTPS URL or the 8-character id from a previous generate_image/edit_image result " +
-    "(the trailing segment of its returned URL). The result includes a publicly reachable URL for each output image " +
+    "The source image can be a public HTTPS URL or the image id from a previous generate_image/edit_image result " +
+    "(the last path segment of its returned URL). The result includes a publicly reachable URL for each output image " +
     "(valid for 24 hours) alongside the raw image content, plus the settings it was produced under. " +
     "The model is selectable via the optional 'model' parameter and defaults to the normal Gemini 2.5 Flash Image model.",
   inputSchema: {
@@ -401,7 +406,7 @@ const EDIT_TOOL_DEFINITION = {
       image: {
         type: "string",
         description:
-          "A public HTTPS URL to the source image, or the 8-character id from a previous generate_image/edit_image result.",
+          "A public HTTPS URL to the source image, or the image id from a previous generate_image/edit_image result.",
       },
       instruction: {
         type: "string",
@@ -552,7 +557,7 @@ async function resolveSourceImage(
   env: Env,
   image: string
 ): Promise<{ data: string; mimeType: string } | { error: string }> {
-  if (/^[a-z0-9-]{8}$/i.test(image)) {
+  if (UUID_RE.test(image) || LEGACY_ID_RE.test(image)) {
     const { value, metadata } = await env.IMAGES.getWithMetadata<{ mimeType?: string }>(
       `img:${image}`,
       "text"
@@ -585,21 +590,43 @@ async function resolveSourceImage(
   }
 
   return {
-    error: "'image' must be an https:// URL or an 8-character id from a previous result",
+    error: "'image' must be an https:// URL or an image id from a previous result",
   };
 }
 
 async function storeImage(
   env: Env,
   img: { data: string; mimeType: string },
-  ctx: { origin: string; token: string }
+  ctx: { origin: string }
 ): Promise<string> {
-  const id = crypto.randomUUID().slice(0, 8);
+  const id = crypto.randomUUID();
   await env.IMAGES.put(`img:${id}`, img.data, {
     expirationTtl: IMAGE_TTL_SECONDS,
     metadata: { mimeType: img.mimeType },
   });
-  return `${ctx.origin}/${ctx.token}/img/${id}`;
+  // Never put the connector token in a link: links get pasted and shared.
+  return `${ctx.origin}/i/${id}`;
+}
+
+async function serveImage(env: Env, id: string): Promise<Response> {
+  const { value, metadata } = await env.IMAGES.getWithMetadata<{ mimeType?: string }>(
+    `img:${id}`,
+    "text"
+  );
+  if (value === null) {
+    return new Response(JSON.stringify({ error: "not found" }), {
+      status: 404,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+
+  return new Response(base64ToBytes(value), {
+    status: 200,
+    headers: {
+      "Content-Type": metadata?.mimeType || "image/png",
+      "Cache-Control": "public, max-age=86400",
+    },
+  });
 }
 
 // One text block per image: URL on its own first line, then the settings actually used. The raw
@@ -611,7 +638,7 @@ function buildImageBlock(url: string, settings: string) {
 async function handleRpc(
   req: JsonRpcRequest,
   env: Env,
-  ctx: { origin: string; token: string }
+  ctx: { origin: string }
 ): Promise<any> {
   switch (req.method) {
     case "initialize":
@@ -796,10 +823,19 @@ async function handleRpc(
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    // Expect path: /<MCP_AUTH_TOKEN>/mcp or /<MCP_AUTH_TOKEN>/img/<id>
+    // Expect path: /i/<image id>, /<MCP_AUTH_TOKEN>/mcp, or /<MCP_AUTH_TOKEN>/img/<id>
     const parts = url.pathname.split("/").filter(Boolean);
     const token = parts[0];
     const endpoint = parts[1];
+
+    // The public image route, matched before the token check: a link opens one image and
+    // nothing else.
+    if (parts.length === 2 && parts[0] === "i" && UUID_RE.test(parts[1])) {
+      if (request.method !== "GET") {
+        return new Response("Method not allowed", { status: 405 });
+      }
+      return serveImage(env, parts[1]);
+    }
 
     if (!token || token !== env.MCP_AUTH_TOKEN) {
       return new Response(JSON.stringify({ error: "unauthorized" }), {
@@ -808,30 +844,15 @@ export default {
       });
     }
 
+    // Links issued before 1.2.0 carry the token. They only work for someone who already holds
+    // it, so they stay until the images behind them expire.
     if (endpoint === "img") {
       const id = parts[2];
       if (request.method !== "GET" || !id) {
         return new Response("Method not allowed", { status: 405 });
       }
 
-      const { value, metadata } = await env.IMAGES.getWithMetadata<{ mimeType?: string }>(
-        `img:${id}`,
-        "text"
-      );
-      if (value === null) {
-        return new Response(JSON.stringify({ error: "not found" }), {
-          status: 404,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-
-      return new Response(base64ToBytes(value), {
-        status: 200,
-        headers: {
-          "Content-Type": metadata?.mimeType || "image/png",
-          "Cache-Control": "public, max-age=86400",
-        },
-      });
+      return serveImage(env, id);
     }
 
     if (endpoint !== "mcp") {
@@ -862,7 +883,7 @@ export default {
       );
     }
 
-    const result = await handleRpc(body, env, { origin: url.origin, token });
+    const result = await handleRpc(body, env, { origin: url.origin });
     return new Response(JSON.stringify(result), {
       headers: { "Content-Type": "application/json" },
     });
