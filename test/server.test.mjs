@@ -143,3 +143,23 @@ test("edit_image accepts a new image id and a pre-1.2.0 id", async (t) => {
   assert.equal(calls.length, 2);
   assert.equal(calls[1].body.contents[0].parts[0].inline_data.data, PNG);
 });
+
+test("only the exact token opens the server", async () => {
+  const worker = await freshWorker();
+  const env = makeEnv();
+  const status = async (token) => (await get(worker, env, `/${token}/mcp`)).status;
+
+  assert.equal(await status(TOKEN), 200);
+  for (const wrong of [TOKEN.slice(0, -1), `${TOKEN}x`, TOKEN.toUpperCase(), "x"]) {
+    assert.equal(await status(wrong), 401, wrong);
+  }
+});
+
+test("a server with no token configured lets nobody in", async () => {
+  const worker = await freshWorker();
+  for (const unset of [undefined, ""]) {
+    const env = makeEnv({ MCP_AUTH_TOKEN: unset });
+    assert.equal((await get(worker, env, "/undefined/mcp")).status, 401);
+    assert.equal((await get(worker, env, "/mcp")).status, 401);
+  }
+});

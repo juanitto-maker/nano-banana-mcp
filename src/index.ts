@@ -608,6 +608,21 @@ async function storeImage(
   return `${ctx.origin}/i/${id}`;
 }
 
+// Compares the connector token in constant time. Both sides are hashed first, so the loop always
+// runs over 32 bytes and neither the token's length nor a matching prefix shows in the timing.
+async function isToken(presented: string, expected: string | undefined): Promise<boolean> {
+  if (!expected) return false;
+  const encoder = new TextEncoder();
+  const [a, b] = await Promise.all(
+    [presented, expected].map(async (value) =>
+      new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value)))
+    )
+  );
+  let difference = 0;
+  for (let i = 0; i < a.length; i++) difference |= a[i] ^ b[i];
+  return difference === 0;
+}
+
 async function serveImage(env: Env, id: string): Promise<Response> {
   const { value, metadata } = await env.IMAGES.getWithMetadata<{ mimeType?: string }>(
     `img:${id}`,
@@ -837,7 +852,7 @@ export default {
       return serveImage(env, parts[1]);
     }
 
-    if (!token || token !== env.MCP_AUTH_TOKEN) {
+    if (!token || !(await isToken(token, env.MCP_AUTH_TOKEN))) {
       return new Response(JSON.stringify({ error: "unauthorized" }), {
         status: 401,
         headers: { "Content-Type": "application/json" },
