@@ -266,3 +266,23 @@ test("a count that cannot be saved is retried, and refused if it still fails", a
   assert.match(texts(refused)[0], /Could not record/);
   assert.equal(calls.length, 1);
 });
+
+test("an image that cannot be stored is still returned", async (t) => {
+  stubGemini(t);
+  t.mock.method(console, "error", () => {});
+  const worker = await freshWorker();
+  const env = makeEnv();
+  await env.IMAGES.put("img:abcd1234", PNG);
+  env.IMAGES.put = async () => {
+    throw new Error("KV PUT failed: 413");
+  };
+
+  const batch = await generate(worker, env, { count: 2 });
+  const edit = await call(worker, env, "edit_image", { image: "abcd1234", instruction: "dusk" });
+
+  for (const [result, expected] of [[batch, 2], [edit, 1]]) {
+    assert.equal(result.isError, false);
+    assert.equal(images(result), expected);
+    assert.match(texts(result)[0], /^Image not stored.*413.*\n.*seed /s);
+  }
+});

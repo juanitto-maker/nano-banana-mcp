@@ -670,6 +670,22 @@ async function isToken(presented: string, expected: string | undefined): Promise
   return difference === 0;
 }
 
+// A generated image is already paid for, so a storage failure must not lose it: the image still
+// goes back inline, with a note where its link would have been.
+async function storeImageOrNote(
+  env: Env,
+  img: { data: string; mimeType: string },
+  ctx: { origin: string }
+): Promise<string> {
+  try {
+    return await storeImage(env, img, ctx);
+  } catch (err: any) {
+    const reason = String(err?.message ?? err).slice(0, 200);
+    console.error("image not stored:", reason);
+    return `Image not stored, so it has no link (${reason}). It is attached below.`;
+  }
+}
+
 async function serveImage(env: Env, id: string): Promise<Response> {
   const { value, metadata } = await env.IMAGES.getWithMetadata<{ mimeType?: string }>(
     `img:${id}`,
@@ -775,7 +791,7 @@ async function handleRpc(
           }
 
           for (const img of images) {
-            const url = await storeImage(env, img, ctx);
+            const url = await storeImageOrNote(env, img, ctx);
             const settings = formatSettings({
               size: decodeImageSize(img.data),
               requestedAspectRatio: aspectRatio.value,
@@ -860,7 +876,7 @@ async function handleRpc(
 
           const textBlocks: any[] = [];
           for (const img of images) {
-            const url = await storeImage(env, img, ctx);
+            const url = await storeImageOrNote(env, img, ctx);
             textBlocks.push(
               buildImageBlock(
                 url,
