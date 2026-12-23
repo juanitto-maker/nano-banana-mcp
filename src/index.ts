@@ -725,7 +725,7 @@ async function handleRpc(
         capabilities: {
           tools: {},
         },
-        serverInfo: { name: "nano-banana-mcp", version: "1.1.0" },
+        serverInfo: { name: "nano-banana-mcp", version: "1.2.0" },
       });
 
     case "tools/list":

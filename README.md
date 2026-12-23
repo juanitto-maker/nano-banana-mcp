@@ -1,6 +1,6 @@
 # nano-banana-mcp
 
-**v1.1.0** — adds optional support for Nano Banana Pro (Gemini 3 Pro Image) alongside the default Gemini 2.5 Flash Image model. See [Model selection](#model-selection) below.
+**v1.2.0** — image links no longer carry the connector token, and `DAILY_IMAGE_LIMIT` can cap daily generations. See [Security and cost](#security-and-cost). Upgrading from an earlier version: set a new token ([DEPLOY.md](DEPLOY.md#upgrading-to-120)).
 
 A Cloudflare Worker exposing Google's Gemini 2.5 Flash Image model ("nano banana") as an MCP tool, for use as a custom connector in Claude.ai.
 
@@ -12,6 +12,13 @@ https://nano-banana-mcp.<subdomain>.workers.dev/<MCP_AUTH_TOKEN>/mcp
 ```
 
 See DEPLOY.md for first-time setup.
+
+## Security and cost
+
+- `MCP_AUTH_TOKEN` is the key to your Gemini bill: anyone who has the connector URL can generate on your account. Use a long random value and give the URL to nobody.
+- Image links do not contain it. Links made before 1.2.0 did, so after upgrading, set a new token and update the connector URL.
+- `DAILY_IMAGE_LIMIT` (optional) caps Gemini image calls per UTC day, counting both tools and every variation. Unset means no limit. A call over the limit is refused before Gemini is contacted; `0`, or a value that is not a whole number, refuses everything. At the prices below, a limit of 50 is about $2 a day of `normal` images, or about $12 if every one is `pro` 4K.
+- The count is kept in Workers KV, so it is a safety net rather than an exact meter: separate Worker instances can go a few over. Each counted image costs one extra KV write (the free plan allows 1,000 writes a day).
 
 ## Parameters
 
@@ -33,7 +40,7 @@ See DEPLOY.md for first-time setup.
 
 | Param | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
-| `image` | string | yes | — | Public HTTPS URL, or the 8-character id from a previous result. |
+| `image` | string | yes | — | Public HTTPS URL, or the image id from a previous result. |
 | `instruction` | string | yes | — | The edit to perform, e.g. "make it dusk". |
 | `aspect_ratio` | enum | no | source framing | Same values as above. Omit to leave the framing alone. |
 | `seed` | integer | no | random, always reported | int32, as above. |
@@ -77,7 +84,7 @@ All of them go into `generationConfig` on the `generateContent` body — the asp
 Every image comes back as its own text content block: the URL on the first line, then the settings it was actually produced under, so the chat side can report them and reuse them in a follow-up request.
 
 ```
-https://nano-banana-mcp.<subdomain>.workers.dev/<token>/img/8be62d09
+https://nano-banana-mcp.<subdomain>.workers.dev/i/<image id>
 variant 2/3 · 1376×768 (16:9) · seed 101 · temp 0.9 · model normal
 ```
 
@@ -104,11 +111,13 @@ If a variation fails partway through a `count > 1` batch, the images already gen
 Since Claude.ai doesn't render raw base64 image blocks from custom MCP connectors, `generate_image` also stores each generated image in a Workers KV namespace (`IMAGES`) and returns a public URL alongside the base64 content:
 
 ```
-https://nano-banana-mcp.<subdomain>.workers.dev/<MCP_AUTH_TOKEN>/img/<id>
+https://nano-banana-mcp.<subdomain>.workers.dev/i/<image id>
 ```
 
+- The link needs no token and opens that one image only. The id is a random UUID, so it cannot be guessed, but anyone you send the link to can see the image.
 - Each image is available at its URL for **24 hours**, after which it expires from KV and the route returns a 404.
-- The URL is auth-gated the same way as `/mcp`: the token must match `MCP_AUTH_TOKEN`.
+- Links issued before 1.2.0 have the form `/<MCP_AUTH_TOKEN>/img/<id>`. They keep working, behind the same token check, until their images expire.
+- If an image cannot be stored, it is still returned inline, with a note in place of its link.
 
 ## Rendering
 
@@ -119,6 +128,6 @@ Tool results are plain MCP content blocks — one text block per image (URL + se
 `edit_image` edits an existing image with a natural-language instruction, using the same Gemini 2.5 Flash Image model. The source `image` argument accepts either:
 
 - a public HTTPS URL to an image, or
-- the 8-character id from a previous `generate_image`/`edit_image` result (the trailing segment of its returned `/img/<id>` URL).
+- the image id from a previous `generate_image`/`edit_image` result (the last path segment of its returned URL).
 
 If `aspect_ratio` is omitted, no `imageConfig` is sent at all and the source image's framing is preserved. Source images are capped at ~6 MB. Like `generate_image`, results are stored in KV and returned as URL(s) + raw image content, so edited images can themselves be passed back into `edit_image` by id for further edits.
