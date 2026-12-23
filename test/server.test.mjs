@@ -163,3 +163,106 @@ test("a server with no token configured lets nobody in", async () => {
     assert.equal((await get(worker, env, "/mcp")).status, 401);
   }
 });
+
+const generate = (worker, env, args = {}) =>
+  call(worker, env, "generate_image", { prompt: "a banana", ...args });
+const images = (result) => result.content.filter((c) => c.type === "image").length;
+
+test("without DAILY_IMAGE_LIMIT nothing is counted or refused", async (t) => {
+  const calls = stubGemini(t);
+  const worker = await freshWorker();
+  for (const unset of [undefined, "", "  "]) {
+    const env = makeEnv({ DAILY_IMAGE_LIMIT: unset });
+    assert.equal(images(await generate(worker, env, { count: 4 })), 4);
+    assert.ok([...env.IMAGES.entries.keys()].every((key) => key.startsWith("img:")));
+  }
+  assert.equal(calls.length, 12);
+});
+
+test("DAILY_IMAGE_LIMIT stops a batch midway, then refuses both tools", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-01-01T12:00:00Z") });
+  const calls = stubGemini(t);
+  const worker = await freshWorker();
+  const env = makeEnv({ DAILY_IMAGE_LIMIT: "2" });
+  await env.IMAGES.put("img:abcd1234", PNG);
+
+  const batch = await generate(worker, env, { count: 4 });
+  assert.equal(batch.isError, false);
+  assert.equal(images(batch), 2);
+  assert.match(texts(batch).at(-1), /Stopped after 2 of 4 .*Daily image limit reached \(2\)/);
+  assert.deepEqual(env.IMAGES.entries.get("usage:2026-01-01"), {
+    value: "2",
+    metadata: undefined,
+    ttl: 172800,
+  });
+
+  const again = await generate(worker, env);
+  const edit = await call(worker, env, "edit_image", { image: "abcd1234", instruction: "dusk" });
+  for (const refused of [again, edit]) {
+    assert.equal(refused.isError, true);
+    assert.match(texts(refused)[0], /Daily image limit reached \(2\)/);
+  }
+  assert.equal(calls.length, 2);
+});
+
+test("the daily limit starts again at 00:00 UTC", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-01-01T23:59:00Z") });
+  stubGemini(t);
+  const worker = await freshWorker();
+  const env = makeEnv({ DAILY_IMAGE_LIMIT: "1" });
+
+  assert.equal((await generate(worker, env)).isError, false);
+  assert.equal((await generate(worker, env)).isError, true);
+  t.mock.timers.setTime(new Date("2026-01-02T00:01:00Z").getTime());
+  assert.equal((await generate(worker, env)).isError, false);
+});
+
+test("parallel calls do not share a slot", async (t) => {
+  const calls = stubGemini(t);
+  const worker = await freshWorker();
+  const env = makeEnv({ DAILY_IMAGE_LIMIT: "3" });
+  const read = env.IMAGES.get;
+  // Answer late, with what was there when asked, so every call reads before any has written.
+  env.IMAGES.get = async (key) => {
+    const value = await read(key);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return value;
+  };
+
+  const results = await Promise.all([1, 2, 3, 4, 5].map(() => generate(worker, env)));
+
+  assert.equal(results.filter((r) => !r.isError).length, 3);
+  assert.equal(calls.length, 3);
+});
+
+test("zero or an unreadable DAILY_IMAGE_LIMIT generates nothing", async (t) => {
+  const calls = stubGemini(t);
+  const worker = await freshWorker();
+  for (const setting of ["0", "ten", "-1", "2.5"]) {
+    const result = await generate(worker, makeEnv({ DAILY_IMAGE_LIMIT: setting }));
+    assert.equal(result.isError, true, setting);
+    assert.match(texts(result)[0], /DAILY_IMAGE_LIMIT|Daily image limit/, setting);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("a count that cannot be saved is retried, and refused if it still fails", async (t) => {
+  const calls = stubGemini(t);
+  t.mock.method(console, "error", () => {});
+  const worker = await freshWorker();
+  const env = makeEnv({ DAILY_IMAGE_LIMIT: "5" });
+  const put = env.IMAGES.put;
+  let failures = 1;
+  env.IMAGES.put = async (key, ...rest) => {
+    if (key.startsWith("usage:") && failures-- > 0) throw new Error("KV PUT failed: 429");
+    return put(key, ...rest);
+  };
+
+  assert.equal((await generate(worker, env)).isError, false);
+  failures = Infinity;
+  const refused = await generate(worker, env);
+
+  assert.equal(refused.isError, true);
+  assert.match(texts(refused)[0], /Could not record/);
+  assert.equal(calls.length, 1);
+});

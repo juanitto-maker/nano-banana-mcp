@@ -2,6 +2,8 @@ export interface Env {
   MCP_AUTH_TOKEN: string;
   GEMINI_API_KEY: string;
   IMAGES: KVNamespace;
+  // Optional: the most images Gemini may be asked for per UTC day. Unset means no limit.
+  DAILY_IMAGE_LIMIT?: string;
 }
 
 const IMAGE_TTL_SECONDS = 86400;
@@ -594,6 +596,51 @@ async function resolveSourceImage(
   };
 }
 
+// The daily limit's tally lives in KV, which is eventually consistent and not atomic, so it is a
+// safety net rather than an exact meter: calls handled by separate Worker instances at the same
+// moment can go a few over. This in-memory figure covers calls sharing one instance.
+let usageSeen = { day: "", count: 0 };
+const USAGE_TTL_SECONDS = 2 * 86400;
+
+// Returns why the next generation must not run, or null once it has been counted.
+async function claimDailySlot(env: Env): Promise<string | null> {
+  const setting = String(env.DAILY_IMAGE_LIMIT ?? "").trim();
+  if (setting === "") return null;
+  if (!/^\d+$/.test(setting)) {
+    return "DAILY_IMAGE_LIMIT is set but is not a whole number, so nothing was generated. Fix or remove it.";
+  }
+  const limit = Number(setting);
+  const day = new Date().toISOString().slice(0, 10);
+  const key = `usage:${day}`;
+
+  try {
+    const stored = Number(await env.IMAGES.get(key)) || 0;
+    // No await between reading and raising the in-memory figure, so parallel calls sharing this
+    // instance cannot take the same slot.
+    const used = Math.max(stored, usageSeen.day === day ? usageSeen.count : 0);
+    if (used >= limit) {
+      return `Daily image limit reached (${limit}). It resets at 00:00 UTC; raise DAILY_IMAGE_LIMIT to allow more.`;
+    }
+    const count = used + 1;
+    usageSeen = { day, count };
+
+    const save = () =>
+      env.IMAGES.put(key, String(Math.max(count, usageSeen.count)), {
+        expirationTtl: USAGE_TTL_SECONDS,
+      });
+    await save().catch(async () => {
+      // KV takes one write per second to a key, so parallel calls can collide: wait and retry.
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      await save();
+    });
+    return null;
+  } catch (err: any) {
+    // Fail closed: a limit that cannot be counted must not be skipped.
+    console.error("daily image limit: KV failed:", err?.message ?? String(err));
+    return "Could not record today's image count, so nothing was generated (DAILY_IMAGE_LIMIT is set). Try again shortly.";
+  }
+}
+
 async function storeImage(
   env: Env,
   img: { data: string; mimeType: string },
@@ -713,6 +760,12 @@ async function handleRpc(
             resolution: resolution.value,
           };
 
+          const refusal = await claimDailySlot(env);
+          if (refusal) {
+            failure = { variant: i + 1, message: refusal };
+            break;
+          }
+
           let images: Array<{ type: string; data: string; mimeType: string }>;
           try {
             images = await callGemini(env, prompt, params);
@@ -801,6 +854,8 @@ async function handleRpc(
             model: model.value,
             resolution: resolution.value,
           };
+          const refusal = await claimDailySlot(env);
+          if (refusal) return toolError(req.id, `edit_image failed: ${refusal}`);
           const images = await callGeminiEdit(env, source, instruction, params);
 
           const textBlocks: any[] = [];
